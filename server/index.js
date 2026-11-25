@@ -1,0 +1,39 @@
+import 'dotenv/config';
+import express from 'express'; import cors from 'cors'; import multer from 'multer'; import XLSX from 'xlsx'; import sharp from 'sharp'; import nodemailer from 'nodemailer'; import path from 'path'; import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const uploads = path.join(__dirname, 'uploads');
+const app = express();
+const upload = multer({ dest: uploads, limits: { fileSize: 15 * 1024 * 1024 } });
+
+app.use(cors()); app.use(express.json({ limit: '2mb' })); app.use('/uploads', express.static(uploads));
+const clean = row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim().toLowerCase().replace(/\s+/g, '_'), String(value ?? '').trim()]));
+const escapeXml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[char]);
+const certificateNumber = index => `RIF/2026/${String(index + 1).padStart(3, '0')}`;
+
+app.post('/api/sheet', upload.single('sheet'), (req, res) => { try { const wb = XLSX.readFile(req.file.path); const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' }).map(clean); const students = rows.filter(row => row.name && row.email); if (!students.length) throw Error('No rows with both "name" and "email" were found.'); res.json({ students }); } catch (error) { res.status(400).json({ error: error.message }); } });
+app.post('/api/template', upload.single('template'), async (req, res) => { try { if (!req.file?.mimetype.startsWith('image/')) throw Error('Please upload a PNG or JPG template.'); const ext = req.file.mimetype === 'image/png' ? '.png' : '.jpg'; const file = `template-${Date.now()}${ext}`; await sharp(req.file.path).rotate().toFile(path.join(uploads, file)); res.json({ template: { file, url: `/uploads/${file}` } }); } catch (error) { res.status(400).json({ error: error.message }); } });
+const text = (message, row) => message.replace(/{{\s*([^}]+)\s*}}/g, (_, key) => row[key.trim().toLowerCase().replace(/\s+/g, '_')] || '');
+
+// Coordinates match the dedicated number and recipient-name areas of the RIF certificate template.
+async function certificate(template, student, index) {
+  const source = path.join(uploads, template.file);
+  const meta = await sharp(source).metadata(); const w = meta.width || 1600; const h = meta.height || 1130;
+  // The template reserves the centre line for the recipient and the end of
+  // the award sentence for the sequential certificate number.
+  const nameSize = Math.round(w * 0.052); const numberSize = Math.round(w * 0.0165);
+  const nameY = Math.round(h * 0.563); const numberY = Math.round(h * 0.473);
+  const svg = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">
+    <style>
+      .certificate-number { font-family: Arial, sans-serif; font-size: ${numberSize}px; font-weight: 700; fill: #171717; letter-spacing: .4px; }
+      .student-name { font-family: Georgia, 'Times New Roman', serif; font-size: ${nameSize}px; font-style: italic; font-weight: 700; fill: #14256c; }
+    </style>
+    <text class="certificate-number" x="${Math.round(w * 0.698)}" y="${numberY}" text-anchor="middle">${escapeXml(certificateNumber(index))}</text>
+    <text class="student-name" x="${Math.round(w / 2)}" y="${nameY}" text-anchor="middle">${escapeXml(student.name)}</text>
+  </svg>`;
+  return sharp(source).composite([{ input: Buffer.from(svg), top: 0, left: 0 }]).png().toBuffer();
+}
+
+app.post('/api/certificates/preview', async (req, res) => { try { const { students, template } = req.body; if (!students?.length || !template) throw Error('Upload both student data and a template first.'); const file = `preview-${Date.now()}.png`; await sharp(await certificate(template, students[0], 0)).toFile(path.join(uploads, file)); res.json({ message: `Preview created for ${students[0].name} (${certificateNumber(0)}).`, previewUrl: `/uploads/${file}` }); } catch (error) { res.status(400).json({ error: error.message }); } });
+app.post('/api/certificates/send', async (req, res) => { try { const { students, template, message } = req.body; if (!students?.length || !template) throw Error('Upload both student data and a template first.'); if (!process.env.SMTP_HOST) throw Error('Email is not configured. Copy .env.example to .env and add SMTP credentials.'); const transport = nodemailer.createTransport({ host: process.env.SMTP_HOST, port: +(process.env.SMTP_PORT || 587), secure: +(process.env.SMTP_PORT || 587) === 465, auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } }); await Promise.all(students.map(async (student, index) => transport.sendMail({ from: process.env.FROM_EMAIL || process.env.SMTP_USER, to: student.email, subject: 'Your certificate is ready', text: text(message, student), attachments: [{ filename: `Certificate-${certificateNumber(index).replaceAll('/', '-')}-${student.name.replace(/\W+/g, '-')}.png`, content: await certificate(template, student, index) }] }))); res.json({ message: `Sent ${students.length} personalized certificate email${students.length === 1 ? '' : 's'} (RIF/2026/001–${certificateNumber(students.length - 1)}).` }); } catch (error) { res.status(400).json({ error: error.message }); } });
+app.listen(process.env.PORT || 4000, () => console.log(`CertiFlow server at http://localhost:${process.env.PORT || 4000}`));
