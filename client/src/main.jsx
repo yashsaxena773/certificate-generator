@@ -2,7 +2,26 @@ import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+// A Vercel build must not use the localhost URL from a developer's .env file.
+const configuredApi = import.meta.env.VITE_API_URL;
+const API = ((import.meta.env.PROD && (!configuredApi || /localhost|127\.0\.0\.1/.test(configuredApi)))
+  ? 'https://certificate-generator-36xh.onrender.com'
+  : (configuredApi || 'http://localhost:4000')).replace(/\/$/, '');
+
+async function request(url, options = {}) {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 55_000);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const data = (response.headers.get('content-type') || '').includes('application/json')
+      ? await response.json() : { error: await response.text() };
+    if (!response.ok) throw Error(data.error || `Request failed (${response.status})`);
+    return data;
+  } catch (error) {
+    if (error.name === 'AbortError') throw Error('The server took too long to respond. Please try again in a minute.');
+    throw error;
+  } finally { window.clearTimeout(timeout); }
+}
 
 function App() {
   const [students, setStudents] = useState([]);
@@ -13,11 +32,11 @@ function App() {
   async function upload(kind, file) {
     if (!file) return; setBusy(true); setStatus('Uploading…'); setPreviewUrl('');
     const body = new FormData(); body.append(kind, file);
-    try { const res = await fetch(`${API}/api/${kind}`, { method: 'POST', body }); const data = await res.json(); if (!res.ok) throw Error(data.error); kind === 'sheet' ? setStudents(data.students) : setTemplate(data.template); setStatus(kind === 'sheet' ? `${data.students.length} students imported.` : 'Certificate template uploaded.'); } catch (error) { setStatus(`Error: ${error.message}`); } finally { setBusy(false); }
+    try { const data = await request(`${API}/api/${kind}`, { method: 'POST', body }); kind === 'sheet' ? setStudents(data.students) : setTemplate(data.template); setStatus(kind === 'sheet' ? `${data.students.length} students imported.` : 'Certificate template uploaded.'); } catch (error) { setStatus(`Error: ${error.message}`); } finally { setBusy(false); }
   }
   async function send(mode) {
     setBusy(true); setStatus(mode === 'preview' ? 'Creating preview…' : 'Sending certificates…');
-    try { const res = await fetch(`${API}/api/certificates/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ students, template, message }) }); const data = await res.json(); if (!res.ok) throw Error(data.error); setStatus(data.message); setPreviewUrl(data.previewUrl ? `${API}${data.previewUrl}` : ''); } catch (error) { setStatus(`Error: ${error.message}`); } finally { setBusy(false); }
+    try { const data = await request(`${API}/api/certificates/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ students, template, message }) }); setStatus(data.message); setPreviewUrl(data.previewUrl ? `${API}${data.previewUrl}` : ''); } catch (error) { setStatus(`Error: ${error.message}`); } finally { setBusy(false); }
   }
   return <main>
     <nav><div className="brand"><span>✦</span> CertiFlow</div><div className="navtag">Certificate delivery studio</div></nav>
